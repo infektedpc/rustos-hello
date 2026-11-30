@@ -2,10 +2,11 @@
 //!
 //! It runs in ring 3 as a real scheduled task: it prints a greeting
 //! (a real `write` syscall from ring 3), prints its real pid (a
-//! real `getpid`), then loops yielding (proving the timer preempts
-//! it like any other task) and exits cleanly after
-//! [`EXIT_AFTER_RUNS`] runs (proving `exit` from ring 3 terminates
-//! just that task).
+//! real `getpid`), sends one IPC message to the shell (a real
+//! `msg_send` — the Batch 12 exchange proof), then loops yielding
+//! (proving the timer preempts it like any other task) and exits
+//! cleanly after [`EXIT_AFTER_RUNS`] runs (proving `exit` from
+//! ring 3 terminates just that task).
 //!
 //! The program logic lives here, in the library, so host tests can
 //! drive it through a [`MockBackend`]: no real syscall is ever
@@ -24,7 +25,11 @@
 #![cfg_attr(not(test), no_std)]
 
 use rustos_libc::{default_backend, uprintln, Syscalls};
-pub use rustos_libc::{FD_STDOUT, SYS_GETPID, SYS_WRITE, SYS_YIELD};
+pub use rustos_libc::{FD_STDOUT, SYS_GETPID, SYS_MSG_SEND, SYS_WRITE, SYS_YIELD};
+
+/// Pid of the shell, by boot order (idle 0, worker 1, hello 2,
+/// shell 3): hello's one IPC message goes there (Batch 12).
+pub const SHELL_PID: u32 = 3;
 
 /// Print a status line every this many runs. At 100 Hz with a
 /// 1-tick quantum and a yield per run, one run is ~20 ms (one
@@ -49,6 +54,15 @@ pub const EXIT_AFTER_RUNS: u64 = 2000;
 pub fn run(sys: &mut Syscalls) -> i32 {
     let pid = sys.getpid().unwrap_or(0);
     uprintln!(sys, "hello from userspace (pid {})", pid);
+    // Batch 12: one IPC message to the shell, sent once after the
+    // greeting — the exchange proof. A missing or full shell
+    // mailbox is a warning, not a failure: hello's job is the
+    // yield loop, and the shell may not be up yet (or at all, in
+    // a one-program boot).
+    match sys.msg_send(SHELL_PID, b"hello from pid 2") {
+        Ok(n) => uprintln!(sys, "hello: sent {} bytes to pid {}", n, SHELL_PID),
+        Err(e) => uprintln!(sys, "hello: ipc send to pid {} failed: {}", SHELL_PID, e),
+    }
     let mut runs: u64 = 0;
     loop {
         runs += 1;
@@ -113,6 +127,55 @@ mod tests {
         assert!(out.contains("hello from userspace (pid 0)"), "output: {out}");
         assert!(out.contains("hello: run 100 (pid 0)"), "output: {out}");
         assert!(out.contains("hello: run 2000 (pid 0)"), "output: {out}");
+    }
+
+    #[test]
+    fn run_sends_one_ipc_message_to_the_shell() {
+        // Batch 12: after the greeting, hello sends one message
+        // to pid 3 (the shell) — the exchange proof. The mock
+        // records the (dst pid, payload). `uprintln!` is one
+        // write per line, so the queued returns are consumed in
+        // order: getpid (2), then the greeting write (default) —
+        // the send itself answers the mock's default return
+        // (4096), so the test pins the call, not the value (the
+        // kernel returns the byte count).
+        let mut mock = MockBackend::new();
+        mock.default_return = 4096;
+        mock.push_returns(&[2]); // getpid -> 2
+        let mut sys = Syscalls::new(&mut mock);
+        assert_eq!(run(&mut sys), 0);
+        drop(sys);
+        let sends = mock.calls_for(SYS_MSG_SEND);
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].a0, SHELL_PID as u64);
+        assert_eq!(mock.ipc_sent, vec![(SHELL_PID, b"hello from pid 2".to_vec())]);
+        let out = String::from_utf8_lossy(&mock.output);
+        assert!(out.contains("hello from userspace (pid 2)"), "output: {out}");
+        assert!(out.contains("hello: sent "), "output: {out}");
+        assert!(out.contains(" bytes to pid 3"), "output: {out}");
+    }
+
+    #[test]
+    fn run_survives_a_failed_ipc_send() {
+        // A missing shell (-ESRCH) is a warning line, not a
+        // failure: hello still runs its loop and exits cleanly.
+        // Queued returns in order: getpid (2), then the greeting
+        // write (-3 — a failed write is silent, so the greeting
+        // never lands in the captured output), then the send
+        // (-3, the warning), then the status lines (default).
+        let mut mock = MockBackend::new();
+        mock.default_return = 4096;
+        mock.push_returns(&[2, -3, -3]);
+        let mut sys = Syscalls::new(&mut mock);
+        assert_eq!(run(&mut sys), 0);
+        drop(sys);
+        assert_eq!(mock.calls_for(SYS_MSG_SEND).len(), 1);
+        let out = String::from_utf8_lossy(&mock.output);
+        assert!(
+            out.contains("hello: ipc send to pid 3 failed: ESRCH (3)"),
+            "output: {out}"
+        );
+        assert_eq!(out.matches("hello: run ").count() as u64, EXIT_AFTER_RUNS / PRINT_EVERY);
     }
 
     #[test]
