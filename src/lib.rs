@@ -29,12 +29,18 @@ extern crate alloc;
 use rustos_libc::{default_backend, uprintln, Syscalls};
 pub use rustos_libc::{FD_STDOUT, SYS_GETPID, SYS_MSG_SEND, SYS_WRITE, SYS_YIELD};
 
-/// Pid of the shell, by boot order (idle 0, worker 1, init 2,
-/// shell 3, hello 4 — Batch 13): hello's one IPC message goes
-/// there (Batch 12). Init spawns the shell FIRST so the shell
-/// keeps pid 3; spawning hello first would put hello at 3 and it
-/// would message its own mailbox.
+/// Pid of the shell, by boot order. x86 (Batch 13): idle 0,
+/// worker 1, init 2, shell 3, hello 4. riscv64 (Phase 4): idle 0,
+/// worker-a 1, worker-b 2, init 3, shell 4, hello 5 — the riscv
+/// kernel runs two workers, so every userspace pid is one higher
+/// than on x86, and hello's one IPC message must go to 4 there.
+/// Init spawns the shell FIRST on both arches so the shell keeps
+/// the pid hello sends to; spawning hello first would put hello
+/// at that pid and it would message its own mailbox.
+#[cfg(target_arch = "x86_64")]
 pub const SHELL_PID: u32 = 3;
+#[cfg(target_arch = "riscv64")]
+pub const SHELL_PID: u32 = 4;
 
 /// Print a status line every this many runs. At 100 Hz with a
 /// 1-tick quantum and a yield per run, one run is ~20 ms (one
@@ -61,9 +67,9 @@ pub fn run(sys: &mut Syscalls) -> i32 {
     uprintln!(sys, "hello from userspace (pid {})", pid);
     // Batch 12: one IPC message to the shell, sent once after the
     // greeting — the exchange proof. The message carries hello's
-    // REAL pid (Batch 13: hello is pid 4 now, not 2 — init took
-    // pid 2), built from the `getpid` above. A missing or full
-    // shell mailbox is a warning, not a failure: hello's job is
+    // REAL pid (Batch 13: hello is pid 4 on x86, pid 5 on riscv64
+    // — init took pid 2 there, pid 3 here), built from the
+    // `getpid` above. A missing or full shell mailbox is a warning, not a failure: hello's job is
     // the yield loop, and the shell may not be up yet (or at all,
     // in a one-program boot).
     let msg = alloc::format!("hello from pid {}", pid);

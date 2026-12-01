@@ -4,9 +4,13 @@
 //! frame (see `rustos_kernel::userspace`): `RIP` is `_start`, `CS`
 //!/`SS` are the user segments, and `RSP` points at the [`StartInfo`]
 //! the kernel placed on the initial user stack — the heap region
-//! the program's allocator needs. `_start` reads it from `[rsp]`
-//! and hands it to [`rustos_libc::start`], which installs the heap
-//! and runs [`rustos_hello::main`].
+//! the program's allocator needs. On riscv64 (Phase 3 of the
+//! RISC-V port) the entry is the same shape, one arch over: the
+//! kernel enters in U-mode through an `sret` frame, `sp` points at
+//! the `StartInfo`, and the riscv `_start` below reads it from
+//! `[sp]`. `_start` reads it from `[rsp]` and hands it to
+//! [`rustos_libc::start`], which installs the heap and runs
+//! [`rustos_hello::main`].
 //!
 //! Entry stack alignment: the kernel sets the initial user `RSP`
 //! to `USER_STACK_TOP - 24`, i.e. 8 mod 16 — the System V entry
@@ -49,6 +53,7 @@ use rustos_libc::{default_backend, Syscalls};
 /// entry expects it (8 mod 16). `start` never returns (it exits
 /// through the `exit` syscall when `main` returns), so no return
 /// address is needed.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn _start() -> ! {
@@ -57,6 +62,43 @@ pub unsafe extern "C" fn _start() -> ! {
         "mov rsi, [rsp + 8]",
         "lea rdx, [rip + {main}]",
         "jmp {start}",
+        main = sym rustos_hello::main,
+        start = sym rustos_libc::start,
+    );
+}
+
+/// Program entry point, entered in U-mode by the kernel's `sret`
+/// frame (Phase 3 of the RISC-V port). `sp` points at the
+/// [`StartInfo`] the kernel placed on the initial user stack.
+///
+/// Naked, by the same necessity as the x86 one: any prologue would
+/// move `sp` before the `StartInfo` read. The four instructions
+/// hand [`rustos_libc::start`] its arguments in registers —
+/// `StartInfo` is two eightbytes, so `a0` = heap base, `a1` =
+/// heap size — plus `main` in `a2`, and tail-jump (not call) so
+/// `start` is entered with the entry `sp` exactly as a callee
+/// entry expects it (16-byte aligned: the riscv kernel sets the
+/// initial user `sp` to `USER_STACK_TOP - 16`, not `- 24` like
+/// x86 — the RISC-V ABI wants 16-aligned `sp` at entry, and the
+/// 16-byte `StartInfo` at `[sp]` fills the gap exactly).
+/// `start` never returns (it exits through the `exit` syscall when
+/// `main` returns), so no return address is needed.
+///
+/// # Safety
+///
+/// The kernel — and only the kernel — may call this: it must be
+/// entered in U-mode with `sp` pointing at a valid [`StartInfo`].
+/// Any other entry reads garbage as the heap region and corrupts
+/// memory. The function never returns.
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+#[no_mangle]
+pub unsafe extern "C" fn _start() -> ! {
+    core::arch::naked_asm!(
+        "ld a0, 0(sp)",
+        "ld a1, 8(sp)",
+        "la a2, {main}",
+        "tail {start}",
         main = sym rustos_hello::main,
         start = sym rustos_libc::start,
     );
