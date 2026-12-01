@@ -24,11 +24,16 @@
 
 #![cfg_attr(not(test), no_std)]
 
+extern crate alloc;
+
 use rustos_libc::{default_backend, uprintln, Syscalls};
 pub use rustos_libc::{FD_STDOUT, SYS_GETPID, SYS_MSG_SEND, SYS_WRITE, SYS_YIELD};
 
-/// Pid of the shell, by boot order (idle 0, worker 1, hello 2,
-/// shell 3): hello's one IPC message goes there (Batch 12).
+/// Pid of the shell, by boot order (idle 0, worker 1, init 2,
+/// shell 3, hello 4 — Batch 13): hello's one IPC message goes
+/// there (Batch 12). Init spawns the shell FIRST so the shell
+/// keeps pid 3; spawning hello first would put hello at 3 and it
+/// would message its own mailbox.
 pub const SHELL_PID: u32 = 3;
 
 /// Print a status line every this many runs. At 100 Hz with a
@@ -55,11 +60,14 @@ pub fn run(sys: &mut Syscalls) -> i32 {
     let pid = sys.getpid().unwrap_or(0);
     uprintln!(sys, "hello from userspace (pid {})", pid);
     // Batch 12: one IPC message to the shell, sent once after the
-    // greeting — the exchange proof. A missing or full shell
-    // mailbox is a warning, not a failure: hello's job is the
-    // yield loop, and the shell may not be up yet (or at all, in
-    // a one-program boot).
-    match sys.msg_send(SHELL_PID, b"hello from pid 2") {
+    // greeting — the exchange proof. The message carries hello's
+    // REAL pid (Batch 13: hello is pid 4 now, not 2 — init took
+    // pid 2), built from the `getpid` above. A missing or full
+    // shell mailbox is a warning, not a failure: hello's job is
+    // the yield loop, and the shell may not be up yet (or at all,
+    // in a one-program boot).
+    let msg = alloc::format!("hello from pid {}", pid);
+    match sys.msg_send(SHELL_PID, msg.as_bytes()) {
         Ok(n) => uprintln!(sys, "hello: sent {} bytes to pid {}", n, SHELL_PID),
         Err(e) => uprintln!(sys, "hello: ipc send to pid {} failed: {}", SHELL_PID, e),
     }
@@ -151,6 +159,30 @@ mod tests {
         assert_eq!(mock.ipc_sent, vec![(SHELL_PID, b"hello from pid 2".to_vec())]);
         let out = String::from_utf8_lossy(&mock.output);
         assert!(out.contains("hello from userspace (pid 2)"), "output: {out}");
+        assert!(out.contains("hello: sent "), "output: {out}");
+        assert!(out.contains(" bytes to pid 3"), "output: {out}");
+    }
+
+    #[test]
+    fn run_message_carries_the_real_pid_not_a_literal() {
+        // Batch 13: hello is pid 4 on a real boot (init took pid
+        // 2), so the message must say "hello from pid 4" — the
+        // old literal "hello from pid 2" would lie about the
+        // sender, and the shell prints whatever it receives. The
+        // greeting and the message both come from the same
+        // `getpid`, so they agree.
+        let mut mock = MockBackend::new();
+        mock.default_return = 4096;
+        mock.push_returns(&[4]); // getpid -> 4
+        let mut sys = Syscalls::new(&mut mock);
+        assert_eq!(run(&mut sys), 0);
+        drop(sys);
+        assert_eq!(mock.ipc_sent, vec![(SHELL_PID, b"hello from pid 4".to_vec())]);
+        let out = String::from_utf8_lossy(&mock.output);
+        assert!(out.contains("hello from userspace (pid 4)"), "output: {out}");
+        // The send's reported byte count is the mock's default
+        // return (4096), not the payload length — the kernel
+        // returns the byte count (16); pin the line, not the value.
         assert!(out.contains("hello: sent "), "output: {out}");
         assert!(out.contains(" bytes to pid 3"), "output: {out}");
     }
